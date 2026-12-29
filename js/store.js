@@ -1,7 +1,7 @@
 // Datenhaltung: alles liegt im Arbeitsspeicher und wird bei jeder Änderung
 // zusätzlich in der Browser-Datenbank (IndexedDB) gespeichert.
 
-import { getAll, write } from './db.js';
+import { getAll, write as writeDb } from './db.js';
 import { newSrs, preview, configure, startOfDay, State } from './scheduler.js';
 
 const decks = new Map();
@@ -10,6 +10,18 @@ let reviews = [];
 let settings = { retention: 0.9, maxInterval: 36500, defaultNewPerDay: 20 };
 let tombstones = {}; // id -> Zeitpunkt der Löschung (wichtig für den Abgleich zwischen Geräten)
 let lastBackup = null;
+let syncState = null; // Verbindung zum automatischen Sichern, siehe sync.js
+
+// Wer hier zuhört, erfährt von jeder Änderung an Stapeln, Karten und Antworten.
+let onChange = () => {};
+export function setChangeListener(fn) {
+  onChange = fn;
+}
+
+async function write(ops) {
+  await writeDb(ops);
+  onChange();
+}
 
 export const DEFAULT_NEW_PER_DAY = 20;
 
@@ -31,6 +43,7 @@ export async function load() {
     if (key === 'settings') settings = { ...settings, ...value };
     if (key === 'tombstones') tombstones = value || {};
     if (key === 'lastBackup') lastBackup = value;
+    if (key === 'sync') syncState = value;
   }
   configure(settings);
 }
@@ -173,9 +186,11 @@ export async function undo({ before, reviewId }) {
   const restored = { ...before, updated: Date.now() };
   cards.set(before.id, restored);
   reviews = reviews.filter((r) => r.id !== reviewId);
+  tombstones[reviewId] = Date.now(); // sonst käme die Antwort beim Abgleich zurück
   await write([
     { store: 'cards', put: restored },
     { store: 'reviews', del: reviewId },
+    metaPut('tombstones', tombstones),
   ]);
   return restored;
 }
@@ -206,7 +221,7 @@ export async function allowMoreNew(deckId, n, now = Date.now()) {
   // Absichtlich ohne "updated" zu ändern: das ist keine Änderung, die auf andere Geräte muss.
   const next = { ...deck, extraNewDay: today, extraNew: extra };
   decks.set(deckId, next);
-  await write([{ store: 'decks', put: next }]);
+  await writeDb([{ store: 'decks', put: next }]);
 }
 
 export function reviewsToday(now = Date.now(), deckId = null) {
@@ -245,11 +260,20 @@ export async function saveSettings(patch) {
 
 export const getLastBackup = () => lastBackup;
 
+// Der Zugang zum automatischen Sichern bleibt auf diesem Gerät und steht in keiner Sicherungsdatei.
+export const getSyncState = () => syncState;
+export async function saveSyncState(value) {
+  syncState = value;
+  await writeDb([metaPut('sync', value)]);
+}
+
 export function oldestCardAt() {
   let min = null;
   for (const c of cards.values()) if (min === null || c.created < min) min = c.created;
   return min;
 }
+
+export const reportData = () => ({ decks: getDecks(), cards: [...cards.values()], reviews });
 
 export const stats = () => ({ decks: decks.size, cards: cards.size, reviews: reviews.length });
 
@@ -270,21 +294,38 @@ export function exportData() {
 
 export async function markBackedUp() {
   lastBackup = Date.now();
-  await write([metaPut('lastBackup', lastBackup)]);
+  await writeDb([metaPut('lastBackup', lastBackup)]);
 }
 
 function looksLikeCard(c) {
   return c && typeof c.id === 'string' && typeof c.deckId === 'string' && c.srs && typeof c.srs.due === 'number';
 }
 
+// Gibt es auf diesem Gerät etwas, das in den anderen Daten fehlt oder dort älter ist?
+function localIsAhead(data) {
+  const newer = (mine, theirs) => {
+    const times = new Map((theirs || []).map((x) => [x?.id, x?.updated || 0]));
+    return [...mine.values()].some((x) => !times.has(x.id) || (x.updated || 0) > times.get(x.id));
+  };
+  const theirTomb = data.tombstones || {};
+  const theirReviews = new Set((data.reviews || []).map((r) => r?.id));
+  return (
+    newer(decks, data.decks) ||
+    newer(cards, data.cards) ||
+    reviews.some((r) => !theirReviews.has(r.id) && !theirTomb[r.id]) ||
+    Object.keys(tombstones).some((id) => !theirTomb[id])
+  );
+}
+
 // Führt eine Sicherung mit den Daten auf diesem Gerät zusammen.
 // Pro Stapel und Karte gewinnt jeweils die neuere Version.
-export async function importData(data) {
+// fromSync: Die Daten kommen aus dem automatischen Abgleich, also nicht als neue Änderung melden.
+export async function importData(data, { fromSync = false } = {}) {
   if (!data || data.app !== 'lernkiste' || !Array.isArray(data.decks) || !Array.isArray(data.cards)) {
     throw new Error('Diese Datei ist keine Lernkiste-Sicherung.');
   }
   const ops = [];
-  const summary = { decksAdded: 0, cardsAdded: 0, cardsUpdated: 0, removed: 0 };
+  const summary = { decksAdded: 0, cardsAdded: 0, cardsUpdated: 0, removed: 0, ahead: localIsAhead(data) };
 
   // Löschungen vom anderen Gerät übernehmen
   const incomingTomb = data.tombstones || {};
@@ -335,19 +376,20 @@ export async function importData(data) {
   // Lernverlauf zusammenführen
   const known = new Set(reviews.map((r) => r.id));
   for (const r of data.reviews || []) {
-    if (!r || typeof r.id !== 'string' || known.has(r.id) || !cards.has(r.cardId)) continue;
+    if (!r || typeof r.id !== 'string' || known.has(r.id) || deadAt(r.id) || !cards.has(r.cardId)) continue;
     reviews.push(r);
     known.add(r.id);
     ops.push({ store: 'reviews', put: r });
   }
   const keep = [];
   for (const r of reviews) {
-    if (cards.has(r.cardId)) keep.push(r);
+    if (cards.has(r.cardId) && !deadAt(r.id)) keep.push(r);
     else ops.push({ store: 'reviews', del: r.id });
   }
   reviews = keep.sort((a, b) => a.reviewedAt - b.reviewedAt);
+  summary.changed = ops.length > 0;
   ops.push(metaPut('tombstones', tombstones));
-  await write(ops);
+  await (fromSync ? writeDb : write)(ops);
   requestPersist();
   return summary;
 }

@@ -97,6 +97,12 @@ export function preview(srs, now = Date.now()) {
   return out;
 }
 
+// Geschätzte Wahrscheinlichkeit (0 bis 1), die Antwort jetzt noch zu wissen.
+export function recallChance(srs, now = Date.now()) {
+  if (srs.state === State.New) return 0;
+  return engine.get_retrievability(toEngine(srs), new Date(now), false);
+}
+
 export function formatInterval(ms) {
   if (ms < MIN) return '< 1 Min';
   if (ms < HOUR) return `${Math.round(ms / MIN)} Min`;
