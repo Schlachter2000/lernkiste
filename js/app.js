@@ -1,6 +1,8 @@
 // Lernkiste: Oberfläche und Bildschirme der App.
 
 import * as store from './store.js';
+import * as sync from './sync.js';
+import { DOC_NAME } from './google-script.js';
 import {
   RATINGS,
   Rating,
@@ -14,7 +16,7 @@ import {
   LEARN_AHEAD_MS,
 } from './scheduler.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 const app = document.getElementById('app');
 
@@ -74,6 +76,10 @@ const ICONS = {
   upload: svg('<path d="M12 14V3"/><path d="M7.5 7.5L12 3l4.5 4.5"/><path d="M4 15v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3"/>'),
   layers: svg('<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>'),
   close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  copy: svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>'),
+  cloud: svg('<path d="M7 19a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4.8 4.8 0 0 1-.5 9.5H7z"/><path d="M9.5 14l2 2 3.5-3.5"/>'),
+  device: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>'),
+  chat: svg('<path d="M4 5h16v11H9l-5 4V5z"/>'),
   play: svg('<path d="M7 4.5v15l12-7.5-12-7.5z"/>'),
 };
 const LOGO = `<svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect x="14" y="10" width="38" height="28" rx="6" transform="rotate(-8 33 24)" class="logo-back"/><rect x="10" y="22" width="44" height="32" rx="7" class="logo-front"/><path d="M22 38l7 7 13-14" class="logo-check"/></svg>`;
@@ -138,6 +144,23 @@ function dialog({ title, message = '', input = false, value = '', placeholder = 
   });
 }
 
+async function copyText(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Ältere Browser: über ein unsichtbares Textfeld kopieren
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) return toast('Kopieren hat nicht geklappt. Markiere den Text bitte von Hand.');
+  }
+  toast(done);
+}
+
 function navigate(hash) {
   if (location.hash === hash) render();
   else location.hash = hash;
@@ -191,6 +214,8 @@ function render() {
   try {
     if (!parts.length) return viewHome();
     if (parts[0] === 'backup') return viewBackup();
+    if (parts[0] === 'connect') return viewConnect();
+    if (parts[0] === 'claude') return viewClaude();
     if (parts[0] === 'settings') return viewSettings();
     if (parts[0] === 'deck' && parts[1]) {
       const deck = store.getDeck(parts[1]);
@@ -250,13 +275,42 @@ function installBanner() {
 }
 
 function backupBanner(now) {
+  const st = sync.getStatus();
+  if (st.connected) {
+    if (!st.error || (st.lastSync && now - st.lastSync < 2 * DAY && st.error.code !== 'key')) return '';
+    return `<a class="banner warn" href="#/backup"><span>${ICONS.cloud}</span><div>Das automatische Sichern klappt gerade nicht. <b>Ansehen</b></div><span>${ICONS.chevron}</span></a>`;
+  }
   const oldest = store.oldestCardAt();
   // Erst erinnern, wenn die Karten schon einen Tag alt sind, dann wöchentlich.
   if (!oldest || now - oldest < DAY) return '';
   const last = store.getLastBackup();
   if (last && now - last < 7 * DAY) return '';
-  const msg = last ? `Deine letzte Sicherung war ${relPast(last, now)}.` : 'Du hast noch keine Sicherung erstellt.';
-  return `<a class="banner warn" href="#/backup"><span>${ICONS.save}</span><div>${msg} <b>Jetzt sichern</b></div><span>${ICONS.chevron}</span></a>`;
+  return `<a class="banner warn" href="#/connect"><span>${ICONS.cloud}</span><div>Deine Karten liegen nur auf diesem Gerät. <b>Automatisches Sichern einrichten</b></div><span>${ICONS.chevron}</span></a>`;
+}
+
+// ---------- Anzeige des automatischen Sicherns ----------
+
+function syncText(now = Date.now()) {
+  const st = sync.getStatus();
+  if (st.busy) return ['busy', 'Wird gesichert …'];
+  if (st.error) return [st.error.code === 'offline' ? 'busy' : 'warn', st.error.message];
+  if (st.dirty || !st.lastSync) return ['busy', 'Wird gleich gesichert'];
+  const min = Math.floor((now - st.lastSync) / 60000);
+  const when = min < 1 ? 'gerade eben' : min < 60 ? `vor ${min} Min` : `${relPast(st.lastSync, now)} um ${timeFmt.format(st.lastSync)} Uhr`;
+  return ['ok', `Automatisch gesichert ${when}`];
+}
+
+function syncLine() {
+  const [cls, text] = syncText();
+  return `<span class="sync-state ${cls}" data-sync-line>${esc(text)}</span>`;
+}
+
+function refreshSyncLine() {
+  for (const el of app.querySelectorAll('[data-sync-line]')) {
+    const [cls, text] = syncText();
+    el.className = `sync-state ${cls}`;
+    el.textContent = text;
+  }
 }
 
 function viewHome() {
@@ -265,12 +319,14 @@ function viewHome() {
   let body;
   if (!decks.length) {
     body = `${installBanner()}
+      ${sync.isConnected() ? `<a class="sync-link" href="#/backup">${syncLine()}</a>` : ''}
       <div class="empty">
         <div class="empty-logo">${LOGO}</div>
         <h2>Willkommen bei Lernkiste</h2>
         <p>Lege für jedes Modul einen eigenen Stapel an und fülle ihn mit Karteikarten. Lernkiste fragt dich jede Karte genau dann wieder ab, wenn du sie sonst bald vergessen würdest.</p>
         <button class="btn primary block" data-act="new-deck">${ICONS.plus} Ersten Stapel anlegen</button>
         <button class="btn ghost block" data-act="sample">Mit Beispiel-Stapel ausprobieren</button>
+        ${sync.isConnected() ? '' : '<p>Lernst du schon auf einem anderen Gerät? <a href="#/connect">Karten von dort holen</a></p>'}
       </div>`;
   } else {
     let due = 0;
@@ -293,6 +349,7 @@ function viewHome() {
         <div><b>${due}</b><span>noch fällig</span></div>
         <div><b>${streak}</b><span>${streak === 1 ? 'Tag' : 'Tage'} in Folge</span></div>
       </section>
+      ${sync.isConnected() ? `<a class="sync-link" href="#/backup">${syncLine()}</a>` : ''}
       ${backupBanner(now)}
       ${installBanner()}
       <div class="section-head"><h2>Deine Stapel</h2>
@@ -337,7 +394,7 @@ const SAMPLE_CARDS = [
   { front: 'Wann drückst du **Einfach**?', back: 'Wenn die Antwort sofort da war.\nDie Karte macht dann eine lange Pause.' },
   { front: 'Warum kommen Karten nicht jeden Tag dran?', back: 'Lernkiste berechnet für jede Karte, wann du sie fast vergessen hättest, und fragt genau dann ab. So lernst du viel mit wenig Aufwand.' },
   { front: 'Was bedeuten die drei farbigen Zahlen?', back: 'Blau: neue Karten\nRot: Karten, die du gerade frisch lernst\nGrün: Karten, die heute zur Wiederholung dran sind' },
-  { front: 'Wo sind deine Karten gespeichert?', back: 'Nur auf diesem Gerät.\nUnter **Sichern** erstellst du eine Sicherungsdatei, die du auf einem anderen Gerät laden kannst.' },
+  { front: 'Wo sind deine Karten gespeichert?', back: 'Auf diesem Gerät.\nUnter **Sichern** richtest du einmal ein, dass sie zusätzlich automatisch in deinem Google-Konto landen.' },
   { front: 'Wie legst du viele Karten auf einmal an?', back: 'Im Stapel auf **Viele Karten einfügen** tippen und pro Zeile schreiben:\nFrage ; Antwort' },
   { front: 'Hauptstadt von Portugal?', back: 'Lissabon' },
 ];
@@ -946,34 +1003,75 @@ function viewBackup() {
   const st = store.stats();
   const last = store.getLastBackup();
   const share = canShareFiles() && isMobile();
-  page({
-    title: 'Sichern & Übertragen',
-    nav: 'backup',
-    body: `
-      <p>Deine Karten sind <b>nur auf diesem Gerät</b> gespeichert. Mit einer Sicherungsdatei schützt du sie vor Verlust und bringst sie auf ein anderes Gerät.</p>
+  const auto = sync.getStatus();
+  const manual = `
       <section class="panel">
-        <h2>1. Sicherung erstellen</h2>
-        <p class="muted">${plural(st.decks, 'Stapel', 'Stapel')}, ${plural(st.cards, 'Karte', 'Karten')}. Letzte Sicherung: ${last ? `${relPast(last)} (${dateFmt.format(last)}, ${timeFmt.format(last)} Uhr)` : 'noch nie'}.</p>
-        ${share ? `<button class="btn primary block" data-act="share">${ICONS.share} Sicherung teilen oder speichern</button>` : ''}
-        <button class="btn ${share ? 'ghost' : 'primary'} block" data-act="download">${ICONS.save} Sicherungsdatei herunterladen</button>
+        <h2>Sicherungsdatei erstellen</h2>
+        <p class="muted">${plural(st.decks, 'Stapel', 'Stapel')}, ${plural(st.cards, 'Karte', 'Karten')}. Letzte Sicherungsdatei: ${last ? `${relPast(last)} (${dateFmt.format(last)}, ${timeFmt.format(last)} Uhr)` : 'noch nie'}.</p>
+        ${share ? `<button class="btn ghost block" data-act="share">${ICONS.share} Sicherung teilen oder speichern</button>` : ''}
+        <button class="btn ghost block" data-act="download">${ICONS.save} Sicherungsdatei herunterladen</button>
       </section>
       <section class="panel">
-        <h2>2. Sicherung laden</h2>
-        <p class="muted">Lädt eine Sicherungsdatei, zum Beispiel vom Laptop. Nichts geht verloren: Neue Karten kommen dazu, und bei Karten, die es auf beiden Geräten gibt, gilt jeweils der neuere Lernstand.</p>
-        <label class="btn primary block file-btn">${ICONS.upload} Sicherungsdatei auswählen
+        <h2>Sicherungsdatei laden</h2>
+        <p class="muted">Nichts geht verloren: Neue Karten kommen dazu, und bei Karten, die es auf beiden Geräten gibt, gilt jeweils der neuere Lernstand.</p>
+        <label class="btn ghost block file-btn">${ICONS.upload} Sicherungsdatei auswählen
           <input type="file" id="import-file" accept=".json,application/json" hidden></label>
-      </section>
+      </section>`;
+  page({
+    title: 'Sichern',
+    nav: 'backup',
+    body: auto.connected
+      ? `
       <section class="panel">
-        <h2>So bringst du deine Karten aufs andere Gerät</h2>
-        <ol class="steps">
-          <li>Hier auf <b>Sicherung ${share ? 'teilen' : 'herunterladen'}</b> tippen.</li>
-          <li>Die Datei aufs andere Gerät bringen, z. B. per Mail an dich selbst, AirDrop, iCloud oder Google Drive.</li>
-          <li>Auf dem anderen Gerät Lernkiste öffnen, auf <b>Sichern</b> und dann <b>Sicherungsdatei auswählen</b> tippen.</li>
-        </ol>
-        <p class="hint">Am besten machst du das immer, bevor du das Gerät wechselst. Dann ist überall der neueste Stand.</p>
-      </section>`,
+        <h2>Automatisches Sichern ist an</h2>
+        <p>${syncLine()}</p>
+        <p class="muted">Jeder Lernfortschritt landet von selbst in deinem Google-Konto. Du musst nichts weiter tun.</p>
+        <button class="btn ghost block" data-act="sync-now">Jetzt sofort abgleichen</button>
+      </section>
+      <div class="menu">
+        <a href="#/claude">${ICONS.chat}<span>Lernstand mit Claude verknüpfen</span>${ICONS.chevron}</a>
+        ${auto.docUrl ? `<a href="${esc(auto.docUrl)}" target="_blank" rel="noopener">${ICONS.list}<span>Lernstand-Dokument ansehen</span>${ICONS.chevron}</a>` : ''}
+      </div>
+      <section class="panel">
+        <h2>Weiteres Gerät verbinden</h2>
+        <p class="muted">Schick dir diesen Code selbst, zum Beispiel per Mail. Auf dem anderen Gerät öffnest du Lernkiste, tippst auf <b>Sichern</b>, dann auf <b>Einrichten</b> und fügst ihn dort ein. Gib den Code sonst niemandem, denn er öffnet deine Karten.</p>
+        <button class="btn ghost block" data-act="copy-code">${ICONS.copy} Verbindungscode kopieren</button>
+      </section>
+      <details class="more"><summary>Sicherungsdatei und Verbindung trennen</summary>
+        ${manual}
+        <button class="btn danger-outline block" data-act="disconnect">Automatisches Sichern auf diesem Gerät ausschalten</button>
+      </details>`
+      : `
+      <section class="panel">
+        <h2>Automatisch sichern</h2>
+        <p>Einmal einrichten, dann nie wieder daran denken: Jeder Lernfortschritt landet von selbst in deinem Google-Konto. Handy und PC haben dann denselben Stand, und Claude kann sehen, was du noch lernen musst.</p>
+        <a class="btn primary block" href="#/connect">${ICONS.cloud} Einrichten</a>
+        <p class="hint">Kostenlos. Dauert einmalig etwa 5 bis 10 Minuten.</p>
+      </section>
+      <h2 class="group-title">Oder von Hand mit einer Datei</h2>
+      ${manual}`,
   });
 
+  actions['sync-now'] = async () => {
+    try {
+      await sync.syncNow();
+      toast('Alles auf dem neuesten Stand');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  actions['copy-code'] = () => copyText(sync.connectionCode(), 'Verbindungscode kopiert');
+  actions.disconnect = async () => {
+    const ok = await dialog({
+      title: 'Automatisches Sichern ausschalten?',
+      message: 'Deine Karten bleiben auf diesem Gerät und in deinem Google-Konto. Neue Lernfortschritte von hier werden dort aber nicht mehr gesichert.',
+      okText: 'Ausschalten',
+      danger: true,
+    });
+    if (!ok) return;
+    await sync.disconnect();
+    render();
+  };
   actions.download = async () => {
     const file = backupFile();
     const url = URL.createObjectURL(file);
@@ -1030,6 +1128,134 @@ function viewBackup() {
 }
 
 // ---------------------------------------------------------------------------
+// Automatisches Sichern einrichten
+// ---------------------------------------------------------------------------
+
+function connectForm(id, label, placeholder) {
+  return `<form id="${id}" class="form" autocomplete="off">
+      <label>${label}<input name="value" placeholder="${placeholder}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <p class="form-error" role="alert" hidden></p>
+      <button class="btn primary block" type="submit">Verbinden</button>
+    </form>`;
+}
+
+function viewConnect() {
+  if (sync.isConnected()) return navigate('#/backup');
+  page({
+    title: 'Automatisch sichern',
+    back: '#/backup',
+    body: `
+      <p>Du richtest in deinem Google-Konto einen kleinen Baustein ein, der deinen Lernstand entgegennimmt. Das machst du nur einmal, am leichtesten am Computer. Es kostet nichts.</p>
+      <details class="more"><summary>Schon auf einem anderen Gerät eingerichtet?</summary>
+        <section class="panel">
+          <p class="muted">Öffne Lernkiste auf dem anderen Gerät, tippe auf <b>Sichern</b> und dann auf <b>Verbindungscode kopieren</b>. Schick dir den Code selbst und füge ihn hier ein. Die Karten beider Geräte werden zusammengeführt.</p>
+          ${connectForm('code-form', 'Verbindungscode', 'LK1-…')}
+        </section>
+      </details>
+      <section class="panel">
+        <h2>1. Code kopieren</h2>
+        <button class="btn primary block" data-act="copy-script" disabled>${ICONS.copy} Code kopieren</button>
+        <p class="hint">Du musst den Code nicht verstehen. Er enthält deinen persönlichen Schlüssel, gib ihn also nicht weiter.</p>
+        <details class="code"><summary>Code ansehen</summary><pre id="script"></pre></details>
+      </section>
+      <section class="panel">
+        <h2>2. Code bei Google einfügen</h2>
+        <a class="btn ghost block" href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">Google Apps Script öffnen</a>
+        <ol class="steps">
+          <li>Melde dich mit dem Google-Konto an, das du auch mit Claude verbunden hast.</li>
+          <li>Du siehst ein Textfeld mit ein paar Zeilen Code. Lösche sie alle und füge den kopierten Code ein.</li>
+          <li>Klick oben auf das <b>Disketten-Symbol</b> (Speichern).</li>
+        </ol>
+      </section>
+      <section class="panel">
+        <h2>3. Bereitstellen</h2>
+        <ol class="steps">
+          <li>Klick oben rechts auf <b>Bereitstellen</b> und dann auf <b>Neue Bereitstellung</b>.</li>
+          <li>Klick neben „Typ auswählen“ auf das <b>Zahnrad</b> und wähle <b>Web-App</b> (manchmal „Webanwendung“).</li>
+          <li>Bei „Ausführen als“ wählst du <b>Ich</b>.</li>
+          <li>Bei „Zugriff“ wählst du <b>Jeder</b> (englisch „Anyone“), nicht „Jeder mit Google-Konto“.</li>
+          <li>Klick auf <b>Bereitstellen</b>, dann auf <b>Zugriff autorisieren</b>, und wähle dein Google-Konto.</li>
+          <li>Google warnt, dass die App nicht überprüft wurde. Das ist hier normal, denn es ist dein eigener, gerade eingefügter Code. Klick auf <b>Erweitert</b>, dann unten auf <b>… öffnen</b> und auf <b>Zulassen</b>.</li>
+        </ol>
+        <p class="hint">Google fragt nach Zugriff auf deine Dokumente und Tabellen. Der Code legt damit nur zwei eigene Dateien an und ändert sonst nichts. „Jeder“ bedeutet, dass die App ohne Google-Anmeldung senden darf. Ohne deinen Schlüssel kommt niemand an deine Karten.</p>
+      </section>
+      <section class="panel">
+        <h2>4. Adresse hier einfügen</h2>
+        <p class="muted">Google zeigt jetzt unter „Web-App“ eine Adresse an, die mit <b>/exec</b> endet. Kopiere sie und füge sie hier ein.</p>
+        ${connectForm('url-form', 'Adresse der Web-App', 'https://script.google.com/macros/s/…/exec')}
+      </section>`,
+  });
+
+  let script = '';
+  sync.prepareScript().then((text) => {
+    script = text;
+    const pre = document.getElementById('script');
+    if (!pre) return;
+    pre.textContent = text;
+    $('[data-act=copy-script]').disabled = false;
+  });
+  actions['copy-script'] = () => copyText(script, 'Code kopiert. Weiter mit Schritt 2.');
+
+  for (const form of app.querySelectorAll('#code-form, #url-form')) {
+    const button = form.querySelector('button');
+    const error = form.querySelector('.form-error');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (button.disabled) return;
+      error.hidden = true;
+      button.disabled = true;
+      button.textContent = 'Wird verbunden …';
+      try {
+        await sync.connect(form.elements.value.value);
+        toast('Verbunden. Ab jetzt wird automatisch gesichert.');
+        navigate(form.id === 'url-form' ? '#/claude' : '#/');
+      } catch (err) {
+        // Steht die Verbindung schon und nur die erste Übertragung hakt, holt die App sie selbst nach.
+        if (sync.isConnected()) return navigate('#/backup');
+        error.textContent = err.message;
+        error.hidden = false;
+        button.disabled = false;
+        button.textContent = 'Verbinden';
+      }
+    });
+  }
+}
+
+const CLAUDE_TEXT = `Mein aktueller Lernstand aus meiner Karteikarten-App steht im Google-Dokument „${DOC_NAME}“. Lies ihn, bevor du mir etwas erklärst, Übungsfragen stellst oder einen Lernplan machst. Wenn Google Drive verbunden ist, lies die aktuelle Fassung direkt aus Google Drive, sonst die Fassung in den Projektdateien. Nenne mir kurz das Datum aus der Zeile „Stand“.
+
+Nutze nur die Stapel, die zum Thema dieses Projekts passen. Beginne mit den Karten unter „Unsicher“, danach „Noch nie gelernt“ und „Im Aufbau“. Was unter „Sitzt“ steht, musst du nicht wiederholen. Achte darauf, welche Themen sich bei den unsicheren Karten häufen, und erkläre mir die Zusammenhänge dahinter.`;
+
+function viewClaude() {
+  const st = sync.getStatus();
+  if (!st.connected) return navigate('#/connect');
+  page({
+    title: 'Mit Claude verknüpfen',
+    back: '#/backup',
+    body: `
+      <p>${syncLine()}</p>
+      <p>Lernkiste schreibt deinen Lernstand in das Google-Dokument <b>„${esc(DOC_NAME)}“</b>. Jetzt zeigst du deinem Claude-Projekt einmal, wo es liegt.</p>
+      <section class="panel">
+        <h2>1. Dokument ins Projekt holen</h2>
+        <ol class="steps">
+          <li>Öffne <a href="https://claude.ai/projects" target="_blank" rel="noopener">claude.ai</a> und dort das Projekt zu deinem Modul.</li>
+          <li>Klick bei den Projektdateien auf <b>+</b> und wähle <b>Google Drive</b>.</li>
+          <li>Wähle <b>„${esc(DOC_NAME)}“</b> aus.</li>
+        </ol>
+        ${st.docUrl ? `<a class="btn ghost block" href="${esc(st.docUrl)}" target="_blank" rel="noopener">Dokument ansehen</a>` : ''}
+      </section>
+      <section class="panel">
+        <h2>2. Claude sagen, was es damit tun soll</h2>
+        <p class="muted">Kopiere diesen Text und füge ihn im Projekt bei den <b>Projektanweisungen</b> ein.</p>
+        <blockquote class="quote">${esc(CLAUDE_TEXT).replace(/\n\n/g, '<br><br>')}</blockquote>
+        <button class="btn primary block" data-act="copy-claude">${ICONS.copy} Text kopieren</button>
+      </section>
+      <p class="hint">Projektdateien aus Google Drive aktualisiert Claude von selbst, manchmal mit etwas Verzögerung. Willst du den allerneuesten Stand, schreib im Chat: „Lies meinen Lernstand neu aus Google Drive.“</p>
+      <a class="btn ghost block" href="#/">Fertig</a>`,
+  });
+  actions['copy-claude'] = () => copyText(CLAUDE_TEXT, 'Text kopiert');
+}
+
+// ---------------------------------------------------------------------------
 // Einstellungen und Hilfe
 // ---------------------------------------------------------------------------
 
@@ -1069,7 +1295,7 @@ function viewSettings() {
         <p class="muted">${plural(stats.decks, 'Stapel', 'Stapel')}, ${plural(stats.cards, 'Karte', 'Karten')}, ${plural(stats.reviews, 'Abfrage', 'Abfragen')} gespeichert.</p>
         <p class="muted" id="persist-info"></p>
       </section>
-      <p class="muted center">Lernkiste ${APP_VERSION} · kostenlos und ohne Konto</p>`,
+      <p class="muted center">Lernkiste ${APP_VERSION} · kostenlos</p>`,
   });
   const form = $('#settings-form');
   form.addEventListener('submit', async (e) => {
@@ -1080,7 +1306,9 @@ function viewSettings() {
   });
   navigator.storage?.persisted?.().then((p) => {
     const el = document.getElementById('persist-info');
-    if (el) el.textContent = p ? 'Der Browser hat zugesagt, deine Daten dauerhaft zu behalten.' : 'Tipp: Installiere die App auf dem Home-Bildschirm und erstelle regelmäßig eine Sicherung, damit nichts verloren geht.';
+    if (el) el.textContent = p ? 'Der Browser hat zugesagt, deine Daten dauerhaft zu behalten.' : sync.isConnected()
+        ? 'Deine Karten werden zusätzlich automatisch in deinem Google-Konto gesichert.'
+        : 'Tipp: Installiere die App auf dem Home-Bildschirm und richte unter „Sichern“ das automatische Sichern ein, damit nichts verloren geht.';
   });
 }
 
@@ -1132,6 +1360,13 @@ async function init() {
     if (document.visibilityState === 'visible' && !document.querySelector('dialog[open]') && !app.querySelector('form')) render();
   });
   render();
+  sync.start({
+    status: refreshSyncLine,
+    data: () => {
+      // Neue Daten von einem anderen Gerät anzeigen, aber niemandem ins Tippen funken.
+      if (!document.querySelector('dialog[open]') && !app.querySelector('form, #search')) render();
+    },
+  });
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('Offline-Modus nicht verfügbar', err));
   }
